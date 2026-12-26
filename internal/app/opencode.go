@@ -717,6 +717,14 @@ func buildOCRequestWithSubpathAndProject(modelID string, bodyMap map[string]any,
 			}
 		}
 	}
+	// Final gate: strip fields this model already rejected, after every
+	// injection/refill above (fingerprint stream_options, prompt_cache_key
+	// recalculation), so learned fields never go back on the wire.
+	surface := "zen"
+	if useGoEndpoint {
+		surface = "go"
+	}
+	stripLearnedUnsupportedFields(unsupportedFieldsKey(surface, subpath, modelID), bodyMap)
 	tryBody, err := json.Marshal(bodyMap)
 	if err != nil {
 		return nil, err
@@ -870,6 +878,15 @@ func callOpenCodeEndpoint(ctx context.Context, endpointSubpath string, upstreamB
 	}
 	log := logging.FromContext(ctx)
 
+	// Fields this model previously rejected as unsupported (learned from
+	// upstream 400s) are stripped up front, including fields we inject
+	// ourselves from config such as prompt_cache_retention.
+	unsupportedKey := unsupportedFieldsKey(surface, endpointSubpath, modelID)
+	if removed := stripLearnedUnsupportedFields(unsupportedKey, bodyMap); len(removed) > 0 {
+		log.Info("stripped learned unsupported fields", "model", modelID, "fields", removed)
+	}
+	stripRetries := 0
+
 	var lastErr error
 	var retryCount int
 	var lastBody []byte
@@ -1015,13 +1032,29 @@ func callOpenCodeEndpoint(ctx context.Context, endpointSubpath string, upstreamB
 			reportKeyResult(keyID, resp.StatusCode, nil, errBody)
 			statsx.RecordKeyUsage(keyID, resp.StatusCode, string(truncateKeyErrBytes(errBody)))
 		}
+		// Upstream 400 naming unsupported request field(s): strip them
+		// (semantic fields are never stripped), remember for this model,
+		// and retry. This auto-adapts to any model instead of hardcoding
+		// model names; it also covers fields injected from our own config.
+		var strippedFields []string
+		if resp.StatusCode == http.StatusBadRequest && stripRetries < 4 {
+			strippedFields = learnAndStripUnsupportedFields(unsupportedKey, bodyMap, errBody)
+		}
 		nonRetryable := isNonRetryableUpstreamError(resp.StatusCode, errBody)
 		canRetry := !nonRetryable && shouldRetryUpstreamStatus(resp.StatusCode) && attempt+1 < maxAttemptsForUpstreamStatus(resp.StatusCode)
 		retryReason := ""
 		if canRetry {
 			retryReason = fmt.Sprintf("status_%d", resp.StatusCode)
 		}
-		if nonRetryable {
+		if len(strippedFields) > 0 {
+			canRetry = true
+			retryReason = "unsupported_field_stripped"
+			stripRetries++
+			maxAttempts++
+			log.Info("upstream rejected unsupported fields; stripped and retrying",
+				"model", modelID, "fields", strippedFields)
+		}
+		if nonRetryable && len(strippedFields) == 0 {
 			if pooled && !keypoolAttemptsExhausted(attempt) {
 				retryReason = "pool_failover"
 				canRetry = true

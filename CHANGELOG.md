@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.15.3
+
+- Auto-strip unsupported request fields per model (`fix(upstream)`): when the
+  upstream rejects a request with 400 naming unsupported field(s) — including
+  fields opencode2api itself injects from config such as
+  `prompt_cache_retention` — the fields are removed, the request is retried,
+  and the model is remembered so later requests strip them up front.
+  Semantic fields (`model`, `messages`, `input`, `tools`, token limits, …)
+  are never stripped. No model names are hardcoded.
+
 ## v0.15.2
 
 - Restore Chat Completions and Responses tool calling on free-tier models (`fix(fingerprint)`):
